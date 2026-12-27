@@ -12,7 +12,7 @@ HDFC Bank Email Alerts
          │
          ▼
 ┌──────────────────┐
-│     bot.py        │ ← Telegram bot (commands + message parser)
+│     bot.py        │ ← Telegram bot (commands)
 └────────┬─────────┘
          │
          ▼

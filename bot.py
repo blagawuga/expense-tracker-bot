@@ -11,12 +11,9 @@ Setup:
   4. python bot.py
 """
 
-import json
 import os
-import re
 import sqlite3
 import logging
-import threading
 from datetime import datetime, timedelta
 from io import BytesIO
 from functools import wraps
@@ -33,11 +30,15 @@ from telegram.ext import (
     ContextTypes, filters
 )
 
+import reports
+from db import DB_PATH, init_db, txn_fingerprint, fingerprint_exists, insert_transaction
+from hdfc_parser import parse_hdfc_email
+from reports import md
+
 # ──────────────────────────────────────────────────────────────
 # CONFIG
 # ──────────────────────────────────────────────────────────────
 BOT_TOKEN   = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
-DB_PATH     = os.environ.get("DB_PATH", "expenses.db")
 ALLOWED_UID = int(os.environ.get("CHAT_ID", "0"))
 
 logging.basicConfig(
@@ -60,92 +61,6 @@ def restricted(func):
     return wrapper
 
 
-# ──────────────────────────────────────────────────────────────
-# DATABASE
-# ──────────────────────────────────────────────────────────────
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS transactions (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id     INTEGER NOT NULL,
-            amount      REAL NOT NULL,
-            txn_type    TEXT NOT NULL,       -- DEBIT / CREDIT
-            mode        TEXT,               -- Credit Card / Debit Card / UPI / UPI Mandate / NEFT / IMPS / Auto Debit
-            merchant    TEXT,
-            category    TEXT DEFAULT 'Uncategorized',
-            card_last4  TEXT,
-            ref_no      TEXT,
-            txn_date    TEXT NOT NULL,       -- ISO date
-            fingerprint TEXT,               -- dedup hash
-            created_at  TEXT DEFAULT (datetime('now'))
-        )
-    """)
-    c.execute("CREATE INDEX IF NOT EXISTS idx_fingerprint ON transactions(fingerprint)")
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS category_rules (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id     INTEGER NOT NULL,
-            keyword     TEXT NOT NULL,
-            category    TEXT NOT NULL
-        )
-    """)
-    conn.commit()
-    conn.close()
-
-def _resolve_date_range(args: list[str], now: datetime) -> tuple[str, str, str] | None:
-    """
-    Parse date range from command args. Supports:
-      today                     → today only
-      yesterday                 → yesterday only
-      week                      → last 7 days
-      month                     → this calendar month
-      year                      → this calendar year
-      YYYY-MM-DD                → from that date to today
-      YYYY-MM-DD  YYYY-MM-DD    → explicit range
-    Returns (date_from, date_to, label) or None on parse error.
-    """
-    today     = now.strftime("%Y-%m-%d")
-    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
-
-    TAGS = {
-        "today":     (today,                          today,  "Today"),
-        "yesterday": (yesterday,                      yesterday, "Yesterday"),
-        "week":      ((now - timedelta(days=6)).strftime("%Y-%m-%d"), today, "Last 7 days"),
-        "month":     (now.strftime("%Y-%m-01"),       today,  now.strftime("%B %Y")),
-        "year":      (now.strftime("%Y-01-01"),       today,  now.strftime("%Y")),
-    }
-
-    if not args:
-        return now.strftime("%Y-%m-01"), today, now.strftime("%B %Y")
-
-    if len(args) == 1:
-        tag = args[0].lower()
-        if tag in TAGS:
-            return TAGS[tag]
-        try:
-            d = datetime.strptime(args[0], "%Y-%m-%d").strftime("%Y-%m-%d")
-            return d, today, f"{args[0]} → today"
-        except ValueError:
-            return None
-
-    if len(args) == 2:
-        def resolve(s):
-            t = s.lower()
-            if t in TAGS:
-                return TAGS[t][0]   # use the "from" date of the tag
-            return datetime.strptime(s, "%Y-%m-%d").strftime("%Y-%m-%d")
-        try:
-            d_from = resolve(args[0])
-            d_to   = resolve(args[1])
-            return d_from, d_to, f"{d_from} → {d_to}"
-        except ValueError:
-            return None
-
-    return None
-
-
 async def _send_long(update, text: str, parse_mode="Markdown", limit=4096):
     """Split text on newlines and send in ≤limit char chunks."""
     lines = text.split("\n")
@@ -161,230 +76,9 @@ async def _send_long(update, text: str, parse_mode="Markdown", limit=4096):
         await update.message.reply_text(chunk, parse_mode=parse_mode)
 
 
-def _md(text: str) -> str:
-    """Escape special characters for Telegram legacy Markdown."""
-    return str(text).replace("_", "\\_").replace("*", "\\*").replace("`", "\\`").replace("[", "\\[")
-
-
-def _txn_fingerprint(body_text: str) -> str:
-    """Hash of the raw email body — pure function, no LLM dependency."""
-    import hashlib
-    return hashlib.sha256(body_text.encode()).hexdigest()[:16]
-
-def add_transaction(user_id, amount, txn_type, mode, merchant, card_last4, ref_no, txn_date, body_text):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-
-    # Dedup check
-    fp = _txn_fingerprint(body_text)
-    c.execute("SELECT id FROM transactions WHERE fingerprint = ? LIMIT 1", (fp,))
-    if c.fetchone():
-        conn.close()
-        return None, None  # duplicate
-
-    # Auto-categorize
-    category = auto_categorize(c, user_id, merchant)
-    c.execute("""
-        INSERT INTO transactions (user_id, amount, txn_type, mode, merchant, category, card_last4, ref_no, txn_date, fingerprint)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (user_id, amount, txn_type, mode, merchant, category, card_last4, ref_no, txn_date, fp))
-    conn.commit()
-    txn_id = c.lastrowid
-    conn.close()
-    return txn_id, category
-
-def auto_categorize(cursor, user_id, merchant):
-    if not merchant:
-        return "Uncategorized"
-    cursor.execute(
-        "SELECT keyword, category FROM category_rules WHERE user_id = ? ORDER BY id",
-        (user_id,)
-    )
-    rules = cursor.fetchall()
-    merchant_lower = merchant.lower()
-
-    # Built-in rules
-    builtin = {
-        "swiggy": "Food & Dining", "zomato": "Food & Dining",
-        "uber": "Transport", "ola": "Transport", "rapido": "Transport",
-        "amazon": "Shopping", "flipkart": "Shopping", "myntra": "Shopping",
-        "bigbasket": "Groceries", "blinkit": "Groceries", "zepto": "Groceries",
-        "jiomart": "Groceries", "dmart": "Groceries",
-        "netflix": "Entertainment", "hotstar": "Entertainment", "spotify": "Entertainment",
-        "airtel": "Utilities", "jio": "Utilities", "vi ": "Utilities",
-        "electricity": "Utilities", "water bill": "Utilities", "gas bill": "Utilities",
-        "petrol": "Fuel", "fuel": "Fuel", "indian oil": "Fuel", "hp ": "Fuel", "bpcl": "Fuel",
-        "pharmacy": "Health", "apollo": "Health", "medplus": "Health",
-        "irctc": "Travel", "makemytrip": "Travel", "goibibo": "Travel",
-    }
-
-    # User rules first (higher priority)
-    for kw, cat in rules:
-        if kw.lower() in merchant_lower:
-            return cat
-
-    for kw, cat in builtin.items():
-        if kw in merchant_lower:
-            return cat
-
-    return "Uncategorized"
-
-
-# ──────────────────────────────────────────────────────────────
-# HDFC EMAIL PARSER — LLM-powered (Ollama or Groq)
-# Set LLM_PROVIDER=ollama (backfill on Mac)
-#     LLM_PROVIDER=groq  (email fetcher on Oracle Cloud)
-# ──────────────────────────────────────────────────────────────
-
-LLM_PROVIDER   = os.environ.get("LLM_PROVIDER", "groq")   # "ollama" or "groq"
-OLLAMA_HOST    = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-OLLAMA_MODEL   = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
-GROQ_API_KEY   = os.environ.get("GROQ_API_KEY", "")
-GROQ_MODEL     = os.environ.get("GROQ_MODEL", "llama-3.1-8b-instant")
-
-PARSE_PROMPT = """You are a bank transaction email parser for HDFC Bank India.
-
-Extract transaction details from the email text and return a JSON object.
-
-Rules:
-- amount: transaction amount as a number. null if not a transaction.
-- txn_type: "DEBIT" if money left the account, "CREDIT" if money came in.
-- mode: payment method — one of: "Credit Card", "Debit Card", "UPI", "UPI Mandate", "NEFT", "IMPS", "Auto Debit". null if unknown.
-- merchant: short clean merchant/person name. For UPI, extract the READABLE NAME that appears AFTER the VPA handle (after the @domain part). E.g. "q889129699@ybl TAMANNA KHATUN" → merchant is "Tamanna Khatun". For cards, use the merchant name. null if truly unknown.
-- card_last4: last 4 digits of card/account if mentioned, else null.
-- ref_no: transaction reference number if present, else null.
-- txn_date: date in YYYY-MM-DD format. Dates like "10-03-26" mean 2026-03-10. null if not found.
-- is_transaction: true only for real money movements. false for OTP, login alerts, promo, mandate setup.
-
-Return ONLY valid JSON, no explanation, no markdown.
-
-Examples:
-Input: "Rs.150.00 has been debited from account 0139 to VPA ibkpos.ep191406@icici M S ABC OUTMEDIA on 10-03-26. UPI ref 600661287781"
-Output: {"amount": 150.0, "txn_type": "DEBIT", "mode": "UPI", "merchant": "M S ABC Outmedia", "card_last4": "0139", "ref_no": "600661287781", "txn_date": "2026-03-10", "is_transaction": true}
-
-Input: "Thank you for using your HDFC Bank Credit Card ending 9407 for Rs 963.00 at SWIGGY on 04-10-2022"
-Output: {"amount": 963.0, "txn_type": "DEBIT", "mode": "Credit Card", "merchant": "Swiggy", "card_last4": "9407", "ref_no": null, "txn_date": "2022-10-04", "is_transaction": true}
-
-Input: "Rs.120.00 has been debited from account 0139 to VPA q889129699@ybl TAMANNA KHATUN on 11-03-26. UPI ref 398758306583"
-Output: {"amount": 120.0, "txn_type": "DEBIT", "mode": "UPI", "merchant": "Tamanna Khatun", "card_last4": "0139", "ref_no": "398758306583", "txn_date": "2026-03-11", "is_transaction": true}
-
-Email:
-{email_text}"""
-
-
-def _build_prompt(email_snippet: str) -> str:
-    return PARSE_PROMPT.replace("{email_text}", email_snippet)
-
-
-def _call_ollama(email_snippet: str) -> str:
-    import requests as req
-    response = req.post(
-        f"{OLLAMA_HOST}/api/chat",
-        json={
-            "model": OLLAMA_MODEL,
-            "messages": [{"role": "user", "content": _build_prompt(email_snippet)}],
-            "stream": False,
-            "format": "json",
-        },
-        timeout=60,
-    )
-    response.raise_for_status()
-    return response.json()["message"]["content"]
-
-
-_groq_local = threading.local()
-
-def _get_groq_client():
-    if not hasattr(_groq_local, "client"):
-        from groq import Groq
-        _groq_local.client = Groq()
-    return _groq_local.client
-
-
-def _call_groq(email_snippet: str) -> str:
-    client = _get_groq_client()
-    response = client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=[{"role": "user", "content": _build_prompt(email_snippet)}],
-        max_completion_tokens=256,
-        temperature=0,
-        stream=False,
-        response_format={"type": "json_object"},
-    )
-    return response.choices[0].message.content
-
-
-def _clean_email(text: str) -> str:
-    """Strip CSS/HTML noise and extract only human-readable content."""
-    import re
-    # Remove everything before Dear (CSS, media queries etc.)
-    m = re.search(r"(Dear\s+(?:Customer|Card\s+Member|Cardholder).*)", text, re.IGNORECASE | re.DOTALL)
-    if m:
-        text = m.group(1)
-    # Strip any remaining HTML tags
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
-
-
-def parse_hdfc_email(text: str) -> dict | None:
-    """
-    Parse HDFC Bank email using LLM (Ollama locally or Groq on cloud).
-    Returns dict with: amount, txn_type, merchant, card_last4, ref_no, txn_date
-    or None if not a transaction email.
-    """
-    try:
-        email_snippet = _clean_email(text)[:800]
-        if LLM_PROVIDER == "ollama":
-            raw = _call_ollama(email_snippet)
-        else:
-            raw = _call_groq(email_snippet)
-        # Strip markdown code fences if model ignores format instruction
-        if raw.startswith("```"):
-            raw = re.sub(r"^```[a-z]*\n?", "", raw)
-            raw = re.sub(r"\n?```$", "", raw)
-
-        data = json.loads(raw)
-
-        if not isinstance(data, dict):
-            logger.error(f"LLM returned non-dict: {raw[:200]}")
-            return None
-        if not data.get("is_transaction"):
-            return None
-        if not data.get("amount"):
-            return None
-        return {
-            "amount": float(str(data["amount"]).replace(",", "")),
-            "txn_type": data.get("txn_type", "DEBIT"),
-            "mode": data.get("mode"),
-            "merchant": data.get("merchant"),
-            "card_last4": data.get("card_last4"),
-            "ref_no": data.get("ref_no"),
-            "txn_date": data.get("txn_date") or datetime.now().strftime("%Y-%m-%d"),
-        }
-
-    except Exception as e:
-        logger.error(f"LLM parser error ({LLM_PROVIDER}): {e}")
-        try:
-            logger.error(f"  Raw response was: {raw[:300]}")
-        except Exception:
-            pass
-        return None
-
-
 # ──────────────────────────────────────────────────────────────
 # CHART HELPERS
 # ──────────────────────────────────────────────────────────────
-
-MODE_EMOJI = {
-    "Credit Card": "💳",
-    "Debit Card":  "🏦",
-    "UPI":         "📱",
-    "UPI Mandate": "🔁",
-    "NEFT":        "🏛",
-    "IMPS":        "⚡",
-    "Auto Debit":  "🔄",
-}
 
 CHART_COLORS = [
     "#6C5CE7", "#00B894", "#FD79A8", "#FDCB6E",
@@ -459,25 +153,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    user_id = update.effective_user.id
-    txn_id, category = add_transaction(
-        user_id=user_id,
-        amount=result["amount"],
-        txn_type=result["txn_type"],
-        mode=result.get("mode"),
-        merchant=result["merchant"],
-        card_last4=result["card_last4"],
-        ref_no=result["ref_no"],
-        txn_date=result["txn_date"],
-        body_text=text,
-    )
-
-    if txn_id is None:
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    fingerprint = txn_fingerprint(text)
+    if fingerprint_exists(c, fingerprint):
+        conn.close()
         await update.message.reply_text(
             "⚠️ *Duplicate detected* — this transaction is already recorded.",
             parse_mode="Markdown"
         )
         return
+
+    category = insert_transaction(c, update.effective_user.id, result, fingerprint)
+    txn_id = c.lastrowid
+    conn.commit()
+    conn.close()
 
     emoji = {"UPI": "📱", "DEBIT": "💳", "CREDIT": "💳"}.get(result["txn_type"], "💸")
     card_info = f" (xx{result['card_last4']})" if result["card_last4"] else ""
@@ -496,10 +186,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @restricted
 async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    now = datetime.now()
-    args = context.args
 
-    parsed = _resolve_date_range(args, now)
+    parsed = reports.resolve_date_range(context.args, datetime.now())
     if parsed is None:
         await update.message.reply_text(
             "Usage: /summary [from] [to]\n"
@@ -526,64 +214,11 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"No transactions found for {label}.")
         return
 
-    debits  = df[df["txn_type"] == "DEBIT"]
-    credits = df[df["txn_type"] == "CREDIT"]
-
-    total_debit  = debits["amount"].sum()
-    total_credit = credits["amount"].sum()
-    net          = total_debit - total_credit
-
-    # ── Message 1: Overview ───────────────────────────────────────
-    lines = [f"📊 *{label}*\n"]
-    lines.append(f"💸 Debited:   ₹{total_debit:>12,.2f}  ({len(debits)} txns)")
-    lines.append(f"💰 Credited:  ₹{total_credit:>12,.2f}  ({len(credits)} txns)")
-    lines.append(f"📉 Net outflow: ₹{net:>10,.2f}")
-
-    # By mode (debits only — what you actually spent)
-    if not debits.empty and "mode" in debits.columns:
-        by_mode = debits.groupby("mode", dropna=False)["amount"].agg(["sum", "count"]).sort_values("sum", ascending=False)
-        lines.append("\n*By Payment Mode (debits):*")
-        for mode, row in by_mode.iterrows():
-            pct   = (row["sum"] / total_debit * 100) if total_debit else 0
-            emoji = MODE_EMOJI.get(str(mode), "💲")
-            lines.append(f"  {emoji} {mode or 'Unknown':14s}  ₹{row['sum']:>10,.2f}  {pct:4.0f}%  ({int(row['count'])} txns)")
-
-    # By category (debits)
-    by_cat = debits.groupby("category")["amount"].sum().sort_values(ascending=False)
-    lines.append("\n*By Category (debits):*")
-    for cat, amt in by_cat.items():
-        pct = (amt / total_debit * 100) if total_debit else 0
-        bar = "█" * int(pct / 5)
-        lines.append(f"  {_md(cat):20s}  ₹{amt:>10,.2f}  {pct:4.0f}%  {bar}")
-
-    await _send_long(update, "\n".join(lines))
-
-    # ── Message 2: Top 20 transactions by amount ──────────────────
-    top = df.nlargest(20, "amount")
-    txn_lines = [f"*Top {len(top)} transactions ({label}):*\n"]
-    for _, r in top.iterrows():
-        emoji    = MODE_EMOJI.get(str(r.get("mode", "")), "💲")
-        arrow    = "↑" if r["txn_type"] == "CREDIT" else "↓"
-        merchant = _md(r["merchant"] or "Unknown")[:22]
-        mode_str = _md(str(r.get("mode") or ""))[:12]
-        txn_lines.append(
-            f"{arrow}{emoji} ₹{r['amount']:>9,.2f}  {merchant:<22s}  {mode_str:<12s}  {r['txn_date']}"
-        )
-
-    await _send_long(update, "\n".join(txn_lines))
-
-    # ── Message 3: Per-mode top transactions (debit modes with >1 txn) ──
-    if "mode" in debits.columns:
-        for mode, group in debits.groupby("mode", dropna=False):
-            if len(group) < 2:
-                continue
-            emoji   = MODE_EMOJI.get(str(mode), "💲")
-            top_grp = group.nlargest(10, "amount")
-            mlines  = [f"{emoji} *{_md(str(mode))} — ₹{group['amount'].sum():,.2f} ({len(group)} txns):*\n"]
-            for _, r in top_grp.iterrows():
-                merchant = _md(r["merchant"] or "Unknown")[:28]
-                mlines.append(f"  ₹{r['amount']:>9,.2f}  {merchant:<28s}  {r['txn_date']}")
-            await _send_long(update, "\n".join(mlines))
+    df = reports.fill_unknown(df)
+    await _send_long(update, reports.overview_message(df, label))
+    await _send_long(update, reports.top_transactions_message(df, label))
+    for message in reports.mode_messages(df):
+        await _send_long(update, message)
 
 
 @restricted
@@ -607,7 +242,7 @@ async def cmd_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Pie chart
     fig, ax = _styled_fig(figsize=(7, 7))
     colors = CHART_COLORS[:len(df)]
-    wedges, texts, autotexts = ax.pie(
+    _, _, autotexts = ax.pie(
         df["total"], labels=df["category"], autopct="%1.0f%%",
         colors=colors, textprops={"color": "#e0e0e0", "fontsize": 10},
         pctdistance=0.8, startangle=140
@@ -712,7 +347,7 @@ async def cmd_recent(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for r in rows:
         tid, amt, ttype, merchant, cat, tdate = r
         emoji = {"UPI": "📱", "DEBIT": "💳", "CREDIT": "💳"}.get(ttype, "💸")
-        lines.append(f"{emoji} `#{tid}` ₹{amt:,.2f} — {_md(merchant or 'Unknown')} [{_md(cat)}] _{tdate}_")
+        lines.append(f"{emoji} `#{tid}` ₹{amt:,.2f} — {md(merchant or 'Unknown')} [{md(cat)}] _{tdate}_")
 
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
@@ -741,10 +376,10 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     total = sum(r[1] for r in rows)
-    lines = [f"🔍 *Search: '{_md(keyword)}'* — {len(rows)} results, ₹{total:,.2f} total\n"]
+    lines = [f"🔍 *Search: '{md(keyword)}'* — {len(rows)} results, ₹{total:,.2f} total\n"]
     for r in rows:
         tid, amt, ttype, merchant, cat, tdate = r
-        lines.append(f"  `#{tid}` ₹{amt:,.2f} — {_md(merchant or 'Unknown')} [{_md(cat)}] _{tdate}_")
+        lines.append(f"  `#{tid}` ₹{amt:,.2f} — {md(merchant or 'Unknown')} [{md(cat)}] _{tdate}_")
 
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
@@ -793,7 +428,6 @@ async def cmd_drilldown(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for the bulk of spend, and every transaction within them.
     """
     user_id = update.effective_user.id
-    now = datetime.now()
 
     if not context.args:
         await update.message.reply_text(
@@ -807,35 +441,12 @@ async def cmd_drilldown(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Split trailing date args from the category name.
-    # Dates/tags are the last 1 or 2 tokens if they look like dates or known tags.
-    DATE_TAGS = {"today", "yesterday", "week", "month", "year"}
-    raw = context.args
-
-    def _is_date_token(s):
-        if s.lower() in DATE_TAGS:
-            return True
-        try:
-            datetime.strptime(s, "%Y-%m-%d")
-            return True
-        except ValueError:
-            return False
-
-    # Peel off trailing date tokens (up to 2)
-    date_tokens = []
-    cat_tokens  = list(raw)
-    for _ in range(2):
-        if cat_tokens and _is_date_token(cat_tokens[-1]):
-            date_tokens.insert(0, cat_tokens.pop())
-        else:
-            break
-
-    category = " ".join(cat_tokens)
+    category, date_args = reports.split_category_and_dates(context.args)
     if not category:
         await update.message.reply_text("Please specify a category name.")
         return
 
-    parsed = _resolve_date_range(date_tokens, now)
+    parsed = reports.resolve_date_range(date_args, datetime.now())
     if parsed is None:
         await update.message.reply_text("Invalid date. Use: today, yesterday, week, month, year, or YYYY-MM-DD.")
         return
@@ -855,68 +466,10 @@ async def cmd_drilldown(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"No debit transactions in '{category}' for {label_date}.")
         return
 
-    total = df["amount"].sum()
-    count = len(df)
-
-    # ── Message 1: Merchant Pareto ────────────────────────────────
-    by_merchant = (
-        df.groupby("merchant", dropna=False)["amount"]
-        .agg(["sum", "count"])
-        .sort_values("sum", ascending=False)
-    )
-
-    lines = [f"🔍 *{_md(category)}* — {label_date}\n"]
-    lines.append(f"Total: ₹{total:,.2f}  ({count} txns)\n")
-    lines.append("*Merchants (Pareto):*")
-
-    cumulative = 0.0
-    for merchant, row in by_merchant.iterrows():
-        pct        = (row["sum"] / total * 100) if total else 0
-        cumulative += pct
-        bar        = "█" * max(1, int(pct / 4))
-        name       = _md(str(merchant) if merchant else "Unknown")[:24]
-
-        # Summarise modes + txn_types for this merchant's transactions
-        txns = df[df["merchant"] == merchant]
-        mode_counts = txns["mode"].value_counts()
-        type_counts = txns["txn_type"].value_counts()
-        mode_str = "  ".join(
-            f"{MODE_EMOJI.get(str(m), '💲')} {m} ×{c}" if c > 1 else f"{MODE_EMOJI.get(str(m), '💲')} {m}"
-            for m, c in mode_counts.items() if m and str(m) != "nan"
-        ) or "Unknown"
-        type_str = "  ".join(
-            f"{'↓' if t == 'DEBIT' else '↑'}{t}" for t in type_counts.index
-        )
-
-        lines.append(
-            f"  {name:<24s}  ₹{row['sum']:>10,.2f}  {pct:4.0f}%  {bar}"
-        )
-        lines.append(
-            f"  {'':24s}  {int(row['count'])} txn{'s' if row['count'] > 1 else ''}  cumulative {cumulative:.0f}%"
-        )
-        lines.append(
-            f"  {'':24s}  {mode_str}  {type_str}"
-        )
-        if cumulative >= 80:
-            remaining = len(by_merchant) - list(by_merchant.index).index(merchant) - 1
-            if remaining > 0:
-                tail_amt = by_merchant.iloc[list(by_merchant.index).index(merchant)+1:]["sum"].sum()
-                lines.append(f"\n  ↳ remaining {remaining} merchant(s): ₹{tail_amt:,.2f} ({100-cumulative:.0f}%)")
-            break
-
-    await _send_long(update, "\n".join(lines))
-
-    # ── Message 2: All transactions, grouped by merchant ─────────
-    for merchant, group in by_merchant.iterrows():
-        txns = df[df["merchant"] == merchant].sort_values("amount", ascending=False)
-        if txns.empty:
-            continue
-        name    = _md(str(merchant) if merchant else "Unknown")[:30]
-        mlines  = [f"*{name}* — ₹{group['sum']:,.2f}\n"]
-        for _, r in txns.iterrows():
-            mode_str = (str(r.get("mode") or ""))[:12]
-            mlines.append(f"  ₹{r['amount']:>9,.2f}  {mode_str:<12s}  {r['txn_date']}")
-        await _send_long(update, "\n".join(mlines))
+    df = reports.fill_unknown(df)
+    await _send_long(update, reports.pareto_message(df, category, label_date))
+    for message in reports.merchant_messages(df):
+        await _send_long(update, message)
 
 
 @restricted
