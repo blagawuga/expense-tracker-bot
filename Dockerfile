@@ -7,7 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy source
-COPY bot.py email_fetcher.py backfill.py ./
+COPY *.py ./
 
 # SERVICE=bot runs bot.py; SERVICE=fetcher runs email_fetcher.py
 ENV SERVICE=bot

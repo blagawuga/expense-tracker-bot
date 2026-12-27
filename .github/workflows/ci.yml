@@ -22,7 +22,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Syntax check
-        run: python -m py_compile bot.py email_fetcher.py backfill.py
+        run: python -m py_compile *.py
 
       - name: Lint with ruff
         run: ruff check .
